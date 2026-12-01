@@ -1,0 +1,24 @@
+# The tests' servers: Google's Firestore emulator, from the Google Cloud CLI 594.0.1 image (its
+# REST API on 19085, no login; it reads `Bearer owner` as an administrator), and the same behind
+# TLS on 19485 (a certificate for firestore.spelaion.test signed by keys/ca.crt, from
+# testing/gen-keys.sh). The emulator keeps every project apart, and each test uses its own.
+# Memory is bounded: 1 GB and 256 MB.
+name: spelaion-plugin-firestore
+
+services:
+  firestore:
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli:594.0.1-emulators
+    command: ["gcloud", "emulators", "firestore", "start", "--host-port=0.0.0.0:8080"]
+    mem_limit: 1g
+    ports:
+      - "127.0.0.1:19085:8080"
+
+  tls:
+    image: haproxy:3.2-alpine
+    mem_limit: 256m
+    depends_on: [firestore]
+    ports:
+      - "127.0.0.1:19485:9443"
+    volumes:
+      - ./tls/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - ./keys/server.pem:/usr/local/etc/haproxy/server.pem:ro
