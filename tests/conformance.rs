@@ -1,34 +1,60 @@
 //! The conformance set of SpelaionDB's plugin protocol, run against this plugin's own program
-//! (ADR-042): it starts, speaks the protocol's version, opens sessions, returns results in the
-//! order the contract says, fails without hanging, obeys a cancel while a statement runs and
-//! ends when its input closes. What the engine's types look like is the engine's own tests.
+//! (ADR-042), through requests (protocol 1.1, ADR-056): it starts, speaks the protocol's version,
+//! opens sessions, returns results in the order the contract says, fails without hanging and
+//! ends when its input closes. The emulator has no request that runs for long, so there is no
+//! cancel to check here. What documents look like is `tests/firestore.rs`.
+//!
+//! It needs the emulator (`ci/services.sh`, `SPELAION_TEST_FIRESTORE=127.0.0.1:19085`). Without
+//! the variable it is skipped, which does not count as tested.
 
-use spelaion_driver_api::ConnectParams;
-use spelaion_plugin_host::conformance::{Target, assert_conforms};
+use serde_json::json;
+use spelaion_driver_api::{ConnectParams, TlsMode};
+use spelaion_plugin_host::conformance::{RequestTarget, assert_conforms_requests};
 
-const PROGRAM: &str = env!("CARGO_BIN_EXE_spelaiondb-plugin-example");
+mod common;
+
+const PROGRAM: &str = env!("CARGO_BIN_EXE_spelaiondb-plugin-firestore");
 
 #[tokio::test]
 async fn the_plugin_conforms() {
-    let target = Target {
+    let Some((host, port)) = common::emulator() else {
+        return;
+    };
+    let database = "projects/conformance/databases/(default)";
+    common::reset(&host, port, "conformance").await;
+    common::commit(
+        &host,
+        port,
+        database,
+        vec![json!({"update": {
+            "name": format!("{database}/documents/one/row"),
+            "fields": {"n": {"integerValue": "1"}},
+        }})],
+    )
+    .await;
+    let target = RequestTarget {
         program: PROGRAM.into(),
-        engine: "example".into(),
-        // A plugin of a server reads where it is from the environment, as SpelaionDB's own
-        // tests do, and skips this test (saying so) when it is not set.
+        engine: "firestore".into(),
         params: ConnectParams {
-            database: "main".into(),
+            host,
+            port,
+            database: database.into(),
+            tls: TlsMode::Disable,
             ..Default::default()
         },
-        one_row: "select 1".into(),
-        refused: "select * from a_table_that_is_not_there".into(),
-        // A statement that runs until it is cancelled; `None` for an engine that cannot cancel.
-        slow: Some("wait".into()),
+        one_row: json!({"get": {"name": format!("{database}/documents/one/row")}}),
+        refused: json!({"runQuery": {"parent": format!("{database}/documents"), "structuredQuery": {
+            "from": [{"collectionId": "one"}],
+            "where": {"fieldFilter": {"field": {"fieldPath": "n"}, "op": "NOT_AN_OPERATOR",
+                                      "value": {"integerValue": "1"}}},
+        }}}),
+        slow: None,
     };
-    assert_conforms(&target).await;
+    assert_conforms_requests(&target).await;
 }
 
 /// `plugin.toml` is what SpelaionDB's pin says of this plugin: it must be what the program
-/// says of itself.
+/// says of itself. The program says it without a server.
 #[tokio::test]
 async fn the_manifest_is_what_the_program_says() {
     let manifest = include_str!("../plugin.toml");
@@ -48,7 +74,6 @@ async fn the_manifest_is_what_the_program_says() {
     assert_eq!(value("engines"), format!("[{}]", engines.join(", ")));
     assert_eq!(info.plugin.name, env!("CARGO_PKG_NAME"));
     assert_eq!(info.plugin.version, env!("CARGO_PKG_VERSION"));
-    // Three numbers, as SpelaionDB's `plugins.toml` wants.
     let min_app = value("min_app");
     let numbers = min_app.trim_matches('"').split('.').count();
     assert_eq!(numbers, 3, "min_app = {min_app}");
