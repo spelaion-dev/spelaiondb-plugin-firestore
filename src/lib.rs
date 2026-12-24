@@ -8,7 +8,8 @@
 //!   asks for rows;
 //! - `{"get": {"name": "projects/p/databases/d/documents/…"}}`, one document, or none;
 //! - `{"commit": {"writes": [{"update": {…}}, {"delete": "…"}]}}`, posted to `:commit`, which
-//!   applies all of its writes or none;
+//!   applies all of its writes or none; an update may carry `updateTransforms`, what the server
+//!   itself works out (its time, an increment, elements of a list);
 //! - `{"create": {"parent": "…/documents[/…]", "collectionId": "…", "document": {…}}}`, a new
 //!   document whose id the server gives: it is answered as a row, so the id is seen.
 //!
@@ -343,10 +344,16 @@ impl Request {
             if !write.keys().all(|key| {
                 matches!(
                     key.as_str(),
-                    "update" | "delete" | "updateMask" | "currentDocument"
+                    "update" | "delete" | "updateMask" | "currentDocument" | "updateTransforms"
                 )
             }) {
                 return Err("a write with something this plugin does not know");
+            }
+            if let Some(transforms) = write.get("updateTransforms")
+                && (!write.contains_key("update")
+                    || !transforms.as_array().is_some_and(|t| !t.is_empty()))
+            {
+                return Err("transforms that are not a list, or not of an update");
             }
             let name = match (write.get("update"), write.get("delete")) {
                 (Some(update), None) => update.get("name").and_then(Json::as_str),
@@ -929,6 +936,16 @@ mod tests {
             json!({"writes": [update]})
         );
         assert_eq!((write.changes, write.created), (Some(1), false));
+        // What the server works out goes as it came.
+        let mut counted = update.clone();
+        counted["updateTransforms"] =
+            json!([{"fieldPath": "n", "increment": {"integerValue": "1"}}]);
+        let write = written(json!({"commit": {"writes": [counted]}}));
+        assert_eq!(
+            serde_json::from_str::<Json>(&write.body).unwrap(),
+            json!({"writes": [counted]})
+        );
+        assert_eq!(write.changes, Some(1));
         // Nobody says whether what is deleted was there.
         let write = written(json!({"commit": {"writes": [{"delete": name}]}}));
         assert_eq!(write.changes, None);
@@ -950,7 +967,10 @@ mod tests {
             json!({"commit": {"writes": [{"delete": ROOT}]}}),
             json!({"commit": {"writes": [{"delete": name, "update": {"name": name}}]}}),
             json!({"commit": {"writes": [{"transform": {"document": name}}]}}),
-            json!({"commit": {"writes": [{"delete": name, "updateTransforms": []}]}}),
+            json!({"commit": {"writes": [{"delete": name, "updateTransforms": [
+                {"fieldPath": "a", "setToServerValue": "REQUEST_TIME"}]}]}}),
+            json!({"commit": {"writes": [{"update": {"name": name}, "updateTransforms": []}]}}),
+            json!({"commit": {"writes": [{"update": {"name": name}, "updateTransforms": {}}]}}),
             json!({"create": {"parent": ROOT, "collectionId": "a"}}),
             json!({"create": {"parent": ROOT, "collectionId": "a/b/c", "document": {"fields": {}}}}),
             json!({"create": {"parent": ROOT, "collectionId": "..", "document": {"fields": {}}}}),

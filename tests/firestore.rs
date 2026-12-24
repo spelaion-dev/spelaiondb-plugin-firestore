@@ -602,6 +602,52 @@ async fn writes_change_one_document_and_say_how_many() {
 }
 
 #[tokio::test]
+async fn an_update_carries_what_the_server_works_out() {
+    let project = "transforms";
+    let Some((host, port, connection)) = fresh(project).await else {
+        return;
+    };
+    let connection = connection.as_ref();
+    let list = |values: &[&str]| {
+        let values: Vec<Value> = values.iter().map(|v| json!({"stringValue": v})).collect();
+        json!({"values": values})
+    };
+    let before = json!({"n": {"integerValue": "1"}, "tags": {"arrayValue": list(&["a", "b"])},
+                        "old": {"arrayValue": list(&["x", "y"])}, "kept": {"booleanValue": true}});
+    events(connection, commit(update(project, "users/alice", before))).await;
+    let mut change = update(project, "users/alice", json!({}));
+    change["updateMask"] = json!({"fieldPaths": []});
+    change["currentDocument"] = json!({"exists": true});
+    change["updateTransforms"] = json!([
+        {"fieldPath": "n", "increment": {"integerValue": "4"}},
+        {"fieldPath": "tags", "appendMissingElements": list(&["b", "c"])},
+        {"fieldPath": "old", "removeAllFromArray": list(&["x"])},
+        {"fieldPath": "at", "setToServerValue": "REQUEST_TIME"},
+    ]);
+    let done = events(connection, commit(change)).await;
+    assert!(
+        matches!(
+            done.as_slice(),
+            [Ok(ExecEvent::Done {
+                rows_affected: Some(1)
+            })]
+        ),
+        "{done:?}"
+    );
+    let mut now = stored(&host, port, project, "users/alice").await.unwrap();
+    let at = now.as_object_mut().unwrap().remove("at");
+    assert!(
+        at.is_some_and(|at| at["timestampValue"].is_string()),
+        "{now}"
+    );
+    assert_eq!(
+        now,
+        json!({"n": {"integerValue": "5"}, "tags": {"arrayValue": list(&["a", "b", "c"])},
+               "old": {"arrayValue": list(&["y"])}, "kept": {"booleanValue": true}})
+    );
+}
+
+#[tokio::test]
 async fn a_new_document_is_answered_with_the_id_it_was_given() {
     let project = "create";
     let Some((host, port, connection)) = fresh(project).await else {

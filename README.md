@@ -17,7 +17,8 @@ SpelaionDB pins by hash the exact release it was tested with (its ADR-042, ADR-0
     `runQuery` body or a document's name, always under the connection's database (ADR-056).
   - **Writes are of one document each:** `doc(…).set(…)`, `.update(…)` and `.delete()` arrive as
     the body of a `commit`, `collection(…).add(…)` as a new document whose id the server gives
-    and the answer shows. A write is sent once: if its answer is lost, the error says that it
+    and the answer shows. An update may carry what the server works out (`updateTransforms`: its
+    time, increments, elements of a list). A write is sent once: if its answer is lost, the error says that it
     may have been applied.
   - **Credentials are SpelaionDB's.** On Google's host the password is an access token the core
     gives: one it signed with a service account key, or a user's token from gcloud; the core
@@ -29,8 +30,7 @@ SpelaionDB pins by hash the exact release it was tested with (its ADR-042, ADR-0
     batch as typed columns, and a last column `…` with whatever did not fit.
   - The explorer shows the database and its root collections; opening one shows its first 200
     documents.
-- **What it does not do yet:** transactions and batches of writes, field transforms
-  (`serverTimestamp()`, `increment(…)`…), read-only connections and agents (ADR-056, point 6),
+- **What it does not do yet:** transactions and batches of writes, read-only connections and agents (ADR-056, point 6),
   subcollections in the explorer, aggregations, cursors and listening to changes. Google itself is not tested here: the tests run against
   Google's own emulator, and Google's mode against the same emulator behind TLS.
 - **License:** Apache-2.0.
