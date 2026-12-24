@@ -1,5 +1,5 @@
 //! What the tests share: where the emulator is, and writing documents to it directly, as an
-//! administrator, through this crate's own HTTP client (the plugin itself writes nothing).
+//! administrator, through this crate's own HTTP client.
 
 #![allow(dead_code)]
 
@@ -65,6 +65,23 @@ pub async fn commit(host: &str, port: u16, database: &str, writes: Vec<Value>) {
         response.status,
         String::from_utf8_lossy(&response.body)
     );
+}
+
+/// The fields of the document `name` (its whole name, plain ids or not), `None` when it is not
+/// there.
+pub async fn document(host: &str, port: u16, name: &str) -> Option<Value> {
+    let root = format!("{}/documents", name.split("/documents/").next().unwrap());
+    let path = spelaion_driver_firestore::url_path(name, &root).expect("a document's name");
+    let response = client(host, port)
+        .send(Method::GET, &path, None)
+        .await
+        .expect("the emulator answers");
+    if response.status.as_u16() == 404 {
+        return None;
+    }
+    assert!(response.status.is_success(), "{}", response.status);
+    let mut document: Value = serde_json::from_slice(&response.body).expect("a document");
+    Some(document["fields"].take())
 }
 
 /// A token shaped like a JWT, as the core signs them: the emulator reads its claims and checks

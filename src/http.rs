@@ -262,15 +262,9 @@ impl Client {
         }
     }
 
-    /// Sends one request and reads its whole answer. A request is sent once: if it is lost on
-    /// the way, it is not sent again.
-    pub async fn send(
-        &mut self,
-        method: Method,
-        path: &str,
-        body: Option<String>,
-    ) -> Result<Response> {
-        let request = self.endpoint.request(method, path, body)?;
+    /// Opens the connection the next request goes on, if there is none to use: what fails here
+    /// failed before anything was sent.
+    pub async fn connect(&mut self) -> Result<()> {
         let reusable = match &mut self.open {
             Some((sender, used)) if used.elapsed() < REUSE_WITHIN && !sender.is_closed() => {
                 sender.ready().await.is_ok()
@@ -281,6 +275,19 @@ impl Client {
             let sender = self.endpoint.handshake().await?;
             self.open = Some((sender, Instant::now()));
         }
+        Ok(())
+    }
+
+    /// Sends one request and reads its whole answer. A request is sent once: if it is lost on
+    /// the way, it is not sent again.
+    pub async fn send(
+        &mut self,
+        method: Method,
+        path: &str,
+        body: Option<String>,
+    ) -> Result<Response> {
+        let request = self.endpoint.request(method, path, body)?;
+        self.connect().await?;
         let (sender, used) = self.open.as_mut().expect("just opened");
         let sent = sender.send_request(request).await;
         *used = Instant::now();

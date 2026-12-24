@@ -18,18 +18,23 @@ says only what is different in this repository.
     requests started after it, and every token ever given is taken out of every error. The
     emulator (`disable`) is sent `Bearer owner` and no secret. `ArrayReader` reads a query's
     answer, one JSON array, element by element as its bytes arrive.
-  - `lib.rs`: the request the core sent (`runQuery` or `get`, SpelaionDB's ADR-056) is checked
+  - `lib.rs`: the request the core sent (`runQuery`, `get`, `commit` or `create`, SpelaionDB's
+    ADR-056) is checked
     to stay under the connection's database, and each path segment is percent-encoded
     (`url_path`), before anything is sent. A query's answer is streamed through a channel of
     one event, so the body is read only when SpelaionDB's credit asks for more. `connect` reads
-    one document nobody writes to check the address, the credential and the database.
+    one document nobody writes to check the address, the credential and the database. **A write is
+    sent once**: when its answer is lost, or it is cancelled after leaving, what is said is that
+    it may have been applied. Firestore does not tell whether a deleted document was there, so a
+    delete counts nothing.
   - `documents.rs`: documents into Arrow by ADR-056's rule: `_id`, the first batch's fields as
     typed columns (integers, doubles, booleans, strings, timestamps; anything else or mixed is
     JSON), and `…` for what does not fit.
 - `src/bin/spelaiondb-plugin-firestore.rs`: the program. It hands the driver to
   `spelaion_plugin_sdk::run` and nothing else.
 - `tests/firestore.rs`: types, filters, ordering, limits, documents found and missing, collection
-  groups, batches, requests refused before they are sent, where credentials may go, and
+  groups, batches, writes and what they leave stored, a write whose answer is lost (against a
+  server of the test's own), requests refused before they are sent, where credentials may go, and
   Google's mode over verified TLS with a renewed token, against the emulator. Each test uses a
   project of its own. `tests/conformance.rs`: SpelaionDB's conformance set against this
   program, and `plugin.toml` checked against what the program says of itself.
