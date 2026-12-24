@@ -8,6 +8,9 @@
 //! test uses a project of its own, which the emulator keeps apart.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use arrow::array::{
     Array, BooleanArray, Float64Array, Int64Array, StringArray, TimestampMicrosecondArray,
@@ -19,6 +22,8 @@ use spelaion_driver_api::{
     ObjectKind, Secret, TlsMode,
 };
 use spelaion_driver_firestore::FirestoreDriver;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 mod common;
 
@@ -498,4 +503,198 @@ async fn googles_mode_sends_the_token_over_verified_tls_and_takes_a_renewed_one(
     let mut wrong = params.clone();
     wrong.host = "elsewhere.spelaion.test".into();
     assert!(FirestoreDriver.connect(&wrong).await.is_err());
+}
+
+/// Everything a request answered, its error included.
+async fn events(
+    connection: &dyn Connection,
+    request: Value,
+) -> Vec<Result<ExecEvent, DriverError>> {
+    connection
+        .execute_request(request, &ExecOptions::default())
+        .await
+        .expect("the request starts")
+        .collect()
+        .await
+}
+
+fn commit(write: Value) -> Value {
+    json!({"commit": {"writes": [write]}})
+}
+
+/// The REST fields of a document of `project`, read past the plugin; `None` when it is not there.
+async fn stored(host: &str, port: u16, project: &str, path: &str) -> Option<Value> {
+    common::document(
+        host,
+        port,
+        &format!("{}/documents/{path}", database(project)),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn writes_change_one_document_and_say_how_many() {
+    let project = "writes";
+    let Some((host, port, connection)) = fresh(project).await else {
+        return;
+    };
+    let connection = connection.as_ref();
+    let name = format!("{}/documents/users/alice", database(project));
+    let affected = |events: &[Result<ExecEvent, DriverError>]| match events {
+        [Ok(ExecEvent::Done { rows_affected })] => *rows_affected,
+        other => panic!("{other:?}"),
+    };
+
+    // The whole document: created, then replaced.
+    let all = json!({"n": {"integerValue": "1"},
+                     "address": {"mapValue": {"fields": {"city": {"stringValue": "Lugo"},
+                                                         "zip": {"stringValue": "27001"}}}}});
+    let done = events(
+        connection,
+        commit(update(project, "users/alice", all.clone())),
+    )
+    .await;
+    assert_eq!(affected(&done), Some(1));
+    assert_eq!(stored(&host, port, project, "users/alice").await, Some(all));
+
+    // Only what the mask names.
+    let mut change = update(
+        project,
+        "users/alice",
+        json!({"address": {"mapValue": {"fields": {"city": {"stringValue": "Vigo"}}}}}),
+    );
+    change["updateMask"] = json!({"fieldPaths": ["address.city"]});
+    change["currentDocument"] = json!({"exists": true});
+    assert_eq!(
+        affected(&events(connection, commit(change.clone())).await),
+        Some(1)
+    );
+    let now = json!({"n": {"integerValue": "1"},
+                     "address": {"mapValue": {"fields": {"city": {"stringValue": "Vigo"},
+                                                         "zip": {"stringValue": "27001"}}}}});
+    assert_eq!(
+        stored(&host, port, project, "users/alice").await,
+        Some(now.clone())
+    );
+
+    // An empty mask changes nothing, and is not the same as no mask.
+    let mut nothing = update(project, "users/alice", json!({}));
+    nothing["updateMask"] = json!({"fieldPaths": []});
+    events(connection, commit(nothing)).await;
+    assert_eq!(stored(&host, port, project, "users/alice").await, Some(now));
+
+    // One that must be there and is not: the server's error, and what to do.
+    change["update"]["name"] = json!(format!("{}/documents/users/nobody", database(project)));
+    match events(connection, commit(change)).await.as_slice() {
+        [Err(DriverError::Database { hint, .. })] => {
+            assert!(hint.as_deref().is_some_and(|h| h.contains("set(…)")));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(stored(&host, port, project, "users/nobody").await, None);
+
+    // Whether what is deleted was there is not said.
+    for _ in 0..2 {
+        let done = events(connection, commit(json!({"delete": name}))).await;
+        assert_eq!(affected(&done), None);
+        assert_eq!(stored(&host, port, project, "users/alice").await, None);
+    }
+}
+
+#[tokio::test]
+async fn a_new_document_is_answered_with_the_id_it_was_given() {
+    let project = "create";
+    let Some((host, port, connection)) = fresh(project).await else {
+        return;
+    };
+    // A collection whose name a URL would read otherwise.
+    let fields = json!({"total": {"integerValue": "3"}});
+    let create = json!({"create": {
+        "parent": format!("{}/documents/users/alice", database(project)),
+        "collectionId": "a b?#%",
+        "document": {"fields": fields},
+    }});
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let answer = run(connection.as_ref(), create.clone(), 100).await;
+        assert_eq!(answer.rows(), 1);
+        assert_eq!(answer.column::<Int64Array>("total").value(0), 3);
+        let id = answer.column::<StringArray>("_id").value(0).to_string();
+        assert_eq!(
+            stored(&host, port, project, &format!("users/alice/a b?#%/{id}")).await,
+            Some(fields.clone())
+        );
+        ids.push(id);
+    }
+    assert_ne!(ids[0], ids[1]);
+}
+
+/// A server that answers `connect`'s check and never a write: it reads one and closes, or
+/// keeps its sender waiting. How many writes arrived.
+async fn silent(hang: bool) -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let writes = Arc::new(AtomicUsize::new(0));
+    let seen = writes.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut head = vec![0u8; 4096];
+                let read = stream.read(&mut head).await.unwrap_or(0);
+                if head[..read].starts_with(b"GET ") {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}")
+                        .await;
+                } else if read > 0 {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    if hang {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            });
+        }
+    });
+    (port, writes)
+}
+
+/// A write whose answer is lost is not sent again, and the error does not read as if nothing
+/// had happened. This needs no emulator.
+#[tokio::test]
+async fn a_write_without_an_answer_may_have_been_applied() {
+    let write = commit(update("lost", "users/alice", json!({})));
+    let (port, writes) = silent(false).await;
+    let connection = FirestoreDriver
+        .connect(&emulator_params("127.0.0.1", port, "lost"))
+        .await
+        .unwrap();
+    match events(connection.as_ref(), write.clone()).await.as_slice() {
+        [Err(DriverError::Connection(message))] => {
+            assert!(message.contains("may have been applied"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+
+    // Cancelled while it waits: the same, as a notice beside the cancellation.
+    let (port, writes) = silent(true).await;
+    let connection = FirestoreDriver
+        .connect(&emulator_params("127.0.0.1", port, "lost"))
+        .await
+        .unwrap();
+    let cancel = connection.cancel_handle();
+    let arrived = writes.clone();
+    let (events, ()) = tokio::join!(events(connection.as_ref(), write), async move {
+        while arrived.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cancel.cancel().await.unwrap();
+    });
+    match events.as_slice() {
+        [Ok(ExecEvent::Notice(notice)), Err(DriverError::Cancelled)] => {
+            assert!(notice.message.contains("may have been applied"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
 }

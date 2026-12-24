@@ -6,7 +6,14 @@
 //! - `{"runQuery": {"parent": "projects/p/databases/d/documents[/…]", "structuredQuery": {…}}}`,
 //!   posted to `{parent}:runQuery`, whose answer is streamed and read only as fast as SpelaionDB
 //!   asks for rows;
-//! - `{"get": {"name": "projects/p/databases/d/documents/…"}}`, one document, or none.
+//! - `{"get": {"name": "projects/p/databases/d/documents/…"}}`, one document, or none;
+//! - `{"commit": {"writes": [{"update": {…}}, {"delete": "…"}]}}`, posted to `:commit`, which
+//!   applies all of its writes or none;
+//! - `{"create": {"parent": "…/documents[/…]", "collectionId": "…", "document": {…}}}`, a new
+//!   document whose id the server gives: it is answered as a row, so the id is seen.
+//!
+//! A write is sent once and never again. When its answer is lost, the error says that it may
+//! have been applied.
 //!
 //! A request's names must be under the connection's own database: anything else is refused
 //! before it is sent. The plugin never reads the text the user typed.
@@ -17,13 +24,13 @@
 //! (`disable`) gets no credential at all: it is sent `Bearer owner`, which it reads as an
 //! administrator.
 //!
-//! Nothing here writes: the language the core reads has no writes yet. Read-only mode and agents
-//! are not offered (ADR-056, point 6).
+//! Read-only mode and agents are not offered (ADR-056, point 6).
 
 pub mod documents;
 pub mod http;
 pub mod tls;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -33,8 +40,8 @@ use hyper::{Method, StatusCode};
 use serde_json::{Value as Json, json};
 use spelaion_driver_api::{
     CancelHandle, Capabilities, ConnectParams, Connection, Driver, DriverError, EventStream,
-    ExecEvent, ExecOptions, KeepAlive, ObjectInfo, ObjectKind, Result, SchemaColumn, SchemaInfo,
-    Secret, TableInfo, TlsMode,
+    ExecEvent, ExecOptions, KeepAlive, Notice, ObjectInfo, ObjectKind, Result, SchemaColumn,
+    SchemaInfo, Secret, TableInfo, TlsMode,
 };
 use tokio::sync::{Notify, mpsc};
 
@@ -248,6 +255,19 @@ enum Request {
     },
     /// `get`: the URL path.
     Get { path: String },
+    /// `commit` or `create`.
+    Write(Write),
+}
+
+/// A request that changes data.
+struct Write {
+    path: String,
+    body: String,
+    /// How many documents it changes, when that is known before the answer: Firestore does not
+    /// say whether a document it deletes was there.
+    changes: Option<u64>,
+    /// Whether the answer is the document it made (`create`).
+    created: bool,
 }
 
 impl Request {
@@ -295,7 +315,80 @@ impl Request {
                 .ok_or_else(|| refused("a document outside this connection's database"))?;
             return Ok(Request::Get { path });
         }
-        Err(refused("neither runQuery nor get"))
+        if let Some(commit) = object.get("commit") {
+            return Self::commit(commit, root)
+                .map(Request::Write)
+                .map_err(refused);
+        }
+        if let Some(create) = object.get("create") {
+            return Self::create(create, root)
+                .map(Request::Write)
+                .map_err(refused);
+        }
+        Err(refused("not runQuery, get, commit or create"))
+    }
+
+    /// Writes of documents under this connection's database, and nothing else beside them.
+    fn commit(commit: &Json, root: &str) -> std::result::Result<Write, &'static str> {
+        let writes = commit
+            .as_object()
+            .filter(|c| c.len() == 1)
+            .and_then(|c| c.get("writes"))
+            .and_then(Json::as_array)
+            .filter(|w| !w.is_empty())
+            .ok_or("a commit that is not a list of writes")?;
+        let mut deletes = false;
+        for write in writes {
+            let write = write.as_object().ok_or("a write that is not one")?;
+            if !write.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "update" | "delete" | "updateMask" | "currentDocument"
+                )
+            }) {
+                return Err("a write with something this plugin does not know");
+            }
+            let name = match (write.get("update"), write.get("delete")) {
+                (Some(update), None) => update.get("name").and_then(Json::as_str),
+                (None, Some(delete)) => {
+                    deletes = true;
+                    delete.as_str()
+                }
+                _ => return Err("a write that is not one update or one delete"),
+            }
+            .ok_or("a write without its document's name")?;
+            url_path(name, root)
+                .filter(|_| name != root)
+                .ok_or("a write outside this connection's database")?;
+        }
+        let path = url_path(root, root).expect("the root");
+        Ok(Write {
+            path: format!("{path}:commit"),
+            body: json!({"writes": writes}).to_string(),
+            changes: (!deletes).then_some(writes.len() as u64),
+            created: false,
+        })
+    }
+
+    /// A new document of a collection under this connection's database.
+    fn create(create: &Json, root: &str) -> std::result::Result<Write, &'static str> {
+        let text = |key: &str| create.get(key).and_then(Json::as_str);
+        let parent = text("parent").ok_or("a create without its parent")?;
+        let collection = text("collectionId")
+            .filter(|id| !id.contains('/'))
+            .ok_or("a create without its collection")?;
+        let fields = create
+            .pointer("/document/fields")
+            .filter(|f| f.is_object())
+            .ok_or("a create without its fields")?;
+        let path = url_path(&format!("{parent}/{collection}"), root)
+            .ok_or("a collection outside this connection's database")?;
+        Ok(Write {
+            path,
+            body: json!({"fields": fields}).to_string(),
+            changes: Some(1),
+            created: true,
+        })
     }
 }
 
@@ -503,6 +596,69 @@ async fn get_document(
     flush(&mut layout, &mut documents, sender).await
 }
 
+/// What is said of a write whose answer never came.
+const MAYBE_APPLIED: &str =
+    "The write was sent and may have been applied: read the document before writing it again.";
+
+/// Sends a write, once. An error that leaves open whether the server applied it says so.
+async fn write(
+    endpoint: Arc<Endpoint>,
+    write: Write,
+    root: String,
+    sent: &AtomicBool,
+    sender: &mpsc::Sender<Result<ExecEvent>>,
+) -> std::result::Result<Option<u64>, Stopped> {
+    let mut client = Client::new(endpoint.clone());
+    // Connecting is apart: what fails there sent nothing.
+    client.connect().await?;
+    sent.store(true, Ordering::SeqCst);
+    let unsure = |error: DriverError| match error {
+        DriverError::Connection(message) => {
+            DriverError::Connection(format!("{message}. {MAYBE_APPLIED}"))
+        }
+        other => other,
+    };
+    let response = client
+        .send(Method::POST, &write.path, Some(write.body))
+        .await
+        .map_err(unsure)?;
+    let json = answer(&endpoint, response.status, &response.body).map_err(|error| {
+        if response.status.is_server_error() {
+            unsure(error)
+        } else {
+            missing_document(response.status, error)
+        }
+    })?;
+    if write.created {
+        let mut documents = vec![Document::from_rest(&json, &root, false)?];
+        flush(&mut None, &mut documents, sender).await?;
+    }
+    Ok(write.changes)
+}
+
+/// Only an update names a document that must be there: the server's error does not say what to
+/// do when it is not.
+fn missing_document(status: StatusCode, error: DriverError) -> DriverError {
+    match error {
+        DriverError::Database {
+            code,
+            message,
+            detail,
+            hint: None,
+            position,
+        } if status == StatusCode::NOT_FOUND => DriverError::Database {
+            code,
+            message,
+            detail,
+            hint: Some(
+                "update(…) changes a document that is already there; set(…) creates it".into(),
+            ),
+            position,
+        },
+        other => other,
+    }
+}
+
 #[async_trait]
 impl Connection for FirestoreConnection {
     fn capabilities(&self) -> &Capabilities {
@@ -527,12 +683,19 @@ impl Connection for FirestoreConnection {
         // One event at a time: the core's credit decides when the next is read.
         let (sender, receiver) = mpsc::channel::<Result<ExecEvent>>(1);
         tokio::spawn(async move {
+            // Whether a write left for the server.
+            let sent = AtomicBool::new(false);
             let run = async {
                 match request {
                     Request::Query { path, body, group } => {
-                        stream_query(endpoint, path, body, root, group, batch_size, &sender).await
+                        stream_query(endpoint, path, body, root, group, batch_size, &sender)
+                            .await
+                            .map(|()| None)
                     }
-                    Request::Get { path } => get_document(endpoint, path, root, &sender).await,
+                    Request::Get { path } => get_document(endpoint, path, root, &sender)
+                        .await
+                        .map(|()| None),
+                    Request::Write(request) => write(endpoint, request, root, &sent, &sender).await,
                 }
             };
             let outcome = tokio::select! {
@@ -541,12 +704,19 @@ impl Connection for FirestoreConnection {
                 outcome = run => outcome,
             };
             let last = match outcome {
-                Ok(()) => Ok(ExecEvent::Done {
-                    rows_affected: None,
-                }),
+                Ok(rows_affected) => Ok(ExecEvent::Done { rows_affected }),
                 // The core stopped reading: nobody is there to tell.
                 Err(Stopped::Gone) => return,
-                Err(Stopped::Failed(error)) => Err(error),
+                Err(Stopped::Failed(error)) => {
+                    if matches!(error, DriverError::Cancelled) && sent.load(Ordering::SeqCst) {
+                        let notice = Notice {
+                            severity: "WARNING".into(),
+                            message: MAYBE_APPLIED.into(),
+                        };
+                        let _ = sender.send(Ok(ExecEvent::Notice(notice))).await;
+                    }
+                    Err(error)
+                }
             };
             let _ = sender.send(last).await;
         });
@@ -704,6 +874,55 @@ mod tests {
             json!({"runQuery": {"parent": ROOT}}),
             json!({"commit": {}}),
             json!({"get": {"name": format!("{ROOT}/a/b")}, "runQuery": {}}),
+        ] {
+            assert!(Request::read(&refused, ROOT).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_write_is_read_and_checked() {
+        let name = format!("{ROOT}/users/alice");
+        let written = |request: Json| match Request::read(&request, ROOT) {
+            Ok(Request::Write(write)) => write,
+            Ok(_) => panic!("{request} is a write"),
+            Err(error) => panic!("{request}: {error}"),
+        };
+        let update = json!({"update": {"name": name, "fields": {}}, "updateMask": {"fieldPaths": []},
+                            "currentDocument": {"exists": true}});
+        let write = written(json!({"commit": {"writes": [update]}}));
+        assert_eq!(write.path, format!("/v1/{ROOT}:commit"));
+        assert_eq!(
+            serde_json::from_str::<Json>(&write.body).unwrap(),
+            json!({"writes": [update]})
+        );
+        assert_eq!((write.changes, write.created), (Some(1), false));
+        // Nobody says whether what is deleted was there.
+        let write = written(json!({"commit": {"writes": [{"delete": name}]}}));
+        assert_eq!(write.changes, None);
+        let write = written(json!({"create": {"parent": name, "collectionId": "a b",
+                                              "document": {"fields": {}}}}));
+        assert_eq!(write.path, format!("/v1/{ROOT}/users/alice/a%20b"));
+        assert_eq!(write.body, r#"{"fields":{}}"#);
+        assert!(write.created);
+
+        let elsewhere = "projects/x/databases/(default)/documents/a/b";
+        for refused in [
+            json!({"commit": {}}),
+            json!({"commit": {"writes": []}}),
+            json!({"commit": {"writes": [{"delete": name}], "transaction": "t"}}),
+            json!({"commit": {"writes": [{"delete": elsewhere}]}}),
+            json!({"commit": {"writes": [{"delete": name}, {"delete": elsewhere}]}}),
+            json!({"commit": {"writes": [{"update": {"name": elsewhere, "fields": {}}}]}}),
+            json!({"commit": {"writes": [{"update": {"fields": {}}}]}}),
+            json!({"commit": {"writes": [{"delete": ROOT}]}}),
+            json!({"commit": {"writes": [{"delete": name, "update": {"name": name}}]}}),
+            json!({"commit": {"writes": [{"transform": {"document": name}}]}}),
+            json!({"commit": {"writes": [{"delete": name, "updateTransforms": []}]}}),
+            json!({"create": {"parent": ROOT, "collectionId": "a"}}),
+            json!({"create": {"parent": ROOT, "collectionId": "a/b/c", "document": {"fields": {}}}}),
+            json!({"create": {"parent": ROOT, "collectionId": "..", "document": {"fields": {}}}}),
+            json!({"create": {"parent": "projects/x/databases/d/documents", "collectionId": "a",
+                              "document": {"fields": {}}}}),
         ] {
             assert!(Request::read(&refused, ROOT).is_err(), "{refused}");
         }

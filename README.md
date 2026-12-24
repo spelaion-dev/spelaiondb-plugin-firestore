@@ -15,6 +15,10 @@ SpelaionDB pins by hash the exact release it was tested with (its ADR-042, ADR-0
     Firestore's libraries: `collection("users").where("age", ">=", 18).orderBy("age").limit(50)`,
     `collectionGroup(…)`, `doc(…)`) and sends this plugin the exact request it checked: a
     `runQuery` body or a document's name, always under the connection's database (ADR-056).
+  - **Writes are of one document each:** `doc(…).set(…)`, `.update(…)` and `.delete()` arrive as
+    the body of a `commit`, `collection(…).add(…)` as a new document whose id the server gives
+    and the answer shows. A write is sent once: if its answer is lost, the error says that it
+    may have been applied.
   - **Credentials are SpelaionDB's.** On Google's host the password is an access token the core
     gives: one it signed with a service account key, or a user's token from gcloud; the core
     sends a new one before it expires (`renew_password`, ADR-095). This plugin reads no key
@@ -25,9 +29,9 @@ SpelaionDB pins by hash the exact release it was tested with (its ADR-042, ADR-0
     batch as typed columns, and a last column `…` with whatever did not fit.
   - The explorer shows the database and its root collections; opening one shows its first 200
     documents.
-- **What it does not do yet:** writes (the language SpelaionDB reads has none yet), read-only
-  connections and agents (ADR-056, point 6), subcollections in the explorer, aggregations,
-  cursors and listening to changes. Google itself is not tested here: the tests run against
+- **What it does not do yet:** transactions and batches of writes, field transforms
+  (`serverTimestamp()`, `increment(…)`…), read-only connections and agents (ADR-056, point 6),
+  subcollections in the explorer, aggregations, cursors and listening to changes. Google itself is not tested here: the tests run against
   Google's own emulator, and Google's mode against the same emulator behind TLS.
 - **License:** Apache-2.0.
 
@@ -45,7 +49,7 @@ SPELAION_TEST_FIRESTORE=127.0.0.1:19085 SPELAION_TEST_FIRESTORE_TLS=127.0.0.1:19
 ```
 
 runs the types, filters, ordering and limits, documents found and missing, collection groups,
-batches, the requests refused before they are sent, where credentials may go, Google's mode
+batches, writes, the requests refused before they are sent, where credentials may go, Google's mode
 over verified TLS with a renewed token, and the protocol's conformance set against this
 plugin's own program. Without the variables the tests that need a server are skipped, which
 does not count as tested.
