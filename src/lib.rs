@@ -596,11 +596,45 @@ async fn get_document(
     flush(&mut layout, &mut documents, sender).await
 }
 
-/// What is said of a write whose answer never came.
+/// What is said of a write that left when nothing says whether it was applied.
 const MAYBE_APPLIED: &str =
     "The write was sent and may have been applied: read the document before writing it again.";
 
-/// Sends a write, once. An error that leaves open whether the server applied it says so.
+/// An error of a write that left, saying that it may have been applied and keeping what the
+/// server said.
+fn unsure(error: DriverError) -> DriverError {
+    match error {
+        DriverError::Connection(message) => {
+            DriverError::Connection(format!("{message}. {MAYBE_APPLIED}"))
+        }
+        DriverError::Other(message) => DriverError::Other(format!("{message}. {MAYBE_APPLIED}")),
+        DriverError::Database {
+            code,
+            message,
+            detail,
+            hint,
+            position,
+        } => DriverError::Database {
+            code,
+            message,
+            detail,
+            hint: Some(match hint {
+                Some(hint) => format!("{hint}. {MAYBE_APPLIED}"),
+                None => MAYBE_APPLIED.into(),
+            }),
+            position,
+        },
+        DriverError::Decode { type_name, message } => DriverError::Decode {
+            type_name,
+            message: format!("{message}. {MAYBE_APPLIED}"),
+        },
+        // It has its own notice.
+        DriverError::Cancelled => DriverError::Cancelled,
+    }
+}
+
+/// Sends a write, once. Only a 4xx says that the server did not apply it: any other error after
+/// it left is [`unsure`], Google's own 5xx and a success that cannot be read included.
 async fn write(
     endpoint: Arc<Endpoint>,
     write: Write,
@@ -612,26 +646,25 @@ async fn write(
     // Connecting is apart: what fails there sent nothing.
     client.connect().await?;
     sent.store(true, Ordering::SeqCst);
-    let unsure = |error: DriverError| match error {
-        DriverError::Connection(message) => {
-            DriverError::Connection(format!("{message}. {MAYBE_APPLIED}"))
-        }
-        other => other,
-    };
     let response = client
         .send(Method::POST, &write.path, Some(write.body))
         .await
         .map_err(unsure)?;
     let json = answer(&endpoint, response.status, &response.body).map_err(|error| {
-        if response.status.is_server_error() {
-            unsure(error)
-        } else {
+        if response.status.is_client_error() {
             missing_document(response.status, error)
+        } else {
+            unsure(error)
         }
     })?;
     if write.created {
-        let mut documents = vec![Document::from_rest(&json, &root, false)?];
-        flush(&mut None, &mut documents, sender).await?;
+        let mut documents = vec![Document::from_rest(&json, &root, false).map_err(unsure)?];
+        flush(&mut None, &mut documents, sender)
+            .await
+            .map_err(|stopped| match stopped {
+                Stopped::Failed(error) => Stopped::Failed(unsure(error)),
+                other => other,
+            })?;
     }
     Ok(write.changes)
 }
