@@ -698,3 +698,141 @@ async fn a_write_without_an_answer_may_have_been_applied() {
     }
     assert_eq!(writes.load(Ordering::SeqCst), 1);
 }
+
+/// A server that answers `connect`'s check, and every write with `status` and `body`. How many
+/// writes arrived.
+async fn answering(status: &'static str, body: &'static str) -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let writes = Arc::new(AtomicUsize::new(0));
+    let seen = writes.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut part = [0u8; 4096];
+                loop {
+                    let read = stream.read(&mut part).await.unwrap_or(0);
+                    if read == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&part[..read]);
+                    if !whole(&request) {
+                        continue;
+                    }
+                    let (status, body) = if request.starts_with(b"GET ") {
+                        ("404 Not Found", "{}")
+                    } else {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        (status, body)
+                    };
+                    request.clear();
+                    let answer = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(answer.as_bytes()).await;
+                }
+            });
+        }
+    });
+    (port, writes)
+}
+
+/// Whether `request` holds its head and all of its body.
+fn whole(request: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(request).to_ascii_lowercase();
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .map_or(0, |length| length.trim().parse().expect("a length"));
+    body.len() >= length
+}
+
+/// A server error leaves open whether the write was applied, whatever its body, and so does a
+/// success that cannot be read; a 4xx does not. This needs no emulator.
+#[tokio::test]
+async fn an_answer_that_does_not_settle_a_write_says_so() {
+    let commit = || commit(update("unsure", "users/alice", json!({})));
+    let create = || {
+        json!({"create": {"parent": format!("{}/documents", database("unsure")),
+                          "collectionId": "users", "document": {"fields": {}}}})
+    };
+    let deadline = r#"{"error":{"code":504,"message":"too late","status":"DEADLINE_EXCEEDED"}}"#;
+    let unavailable = r#"{"error":{"code":503,"message":"not now","status":"UNAVAILABLE"}}"#;
+    let internal = r#"{"error":{"code":500,"message":"oh no","status":"INTERNAL"}}"#;
+    let invalid = r#"{"error":{"code":400,"message":"no","status":"INVALID_ARGUMENT"}}"#;
+    let exhausted = r#"{"error":{"code":429,"message":"no","status":"RESOURCE_EXHAUSTED"}}"#;
+    for (request, status, body, code, may) in [
+        (
+            create(),
+            "504 Gateway Timeout",
+            deadline,
+            Some("DEADLINE_EXCEEDED"),
+            true,
+        ),
+        (
+            commit(),
+            "504 Gateway Timeout",
+            deadline,
+            Some("DEADLINE_EXCEEDED"),
+            true,
+        ),
+        (
+            create(),
+            "503 Service Unavailable",
+            unavailable,
+            Some("UNAVAILABLE"),
+            true,
+        ),
+        (
+            create(),
+            "500 Internal Server Error",
+            internal,
+            Some("INTERNAL"),
+            true,
+        ),
+        (create(), "502 Bad Gateway", "<html></html>", None, true),
+        (create(), "200 OK", "<html></html>", None, true),
+        (commit(), "200 OK", "<html></html>", None, true),
+        // The document it made, without its name.
+        (create(), "200 OK", "{}", None, true),
+        (
+            create(),
+            "400 Bad Request",
+            invalid,
+            Some("INVALID_ARGUMENT"),
+            false,
+        ),
+        (
+            create(),
+            "429 Too Many Requests",
+            exhausted,
+            Some("RESOURCE_EXHAUSTED"),
+            false,
+        ),
+    ] {
+        let (port, writes) = answering(status, body).await;
+        let connection = FirestoreDriver
+            .connect(&emulator_params("127.0.0.1", port, "unsure"))
+            .await
+            .unwrap();
+        let events = events(connection.as_ref(), request).await;
+        let [Err(error)] = events.as_slice() else {
+            panic!("{status}: {events:?}");
+        };
+        // Google's code stays where it was.
+        let found = match error {
+            DriverError::Database { code, .. } => code.as_deref(),
+            _ => None,
+        };
+        assert_eq!(found, code, "{status}: {error:?}");
+        let said = format!("{error:?}").contains("may have been applied");
+        assert_eq!(said, may, "{status}: {error:?}");
+        assert_eq!(writes.load(Ordering::SeqCst), 1, "{status}");
+    }
+}

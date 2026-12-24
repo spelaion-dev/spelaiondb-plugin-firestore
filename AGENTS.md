@@ -24,9 +24,9 @@ says only what is different in this repository.
     (`url_path`), before anything is sent. A query's answer is streamed through a channel of
     one event, so the body is read only when SpelaionDB's credit asks for more. `connect` reads
     one document nobody writes to check the address, the credential and the database. **A write is
-    sent once**: when its answer is lost, or it is cancelled after leaving, what is said is that
-    it may have been applied. Firestore does not tell whether a deleted document was there, so a
-    delete counts nothing.
+    sent once**: when its answer is lost, it is cancelled after leaving, or it ends in any
+    error that is not a 4xx, what is said is that it may have been applied. Firestore does not
+    tell whether a deleted document was there, so a delete counts nothing.
   - `documents.rs`: documents into Arrow by ADR-056's rule: `_id`, the first batch's fields as
     typed columns (integers, doubles, booleans, strings, timestamps; anything else or mixed is
     JSON), and `…` for what does not fit.
